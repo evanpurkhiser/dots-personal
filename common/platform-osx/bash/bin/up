@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+#
+# Upgrade everything: Homebrew formulae and Neovim plugins, then tick off the
+# recurring "Update software packages" task in Things 3.
+
+set -euo pipefail
+
+task_title="Update software packages"
+
+echo "==> Upgrading Homebrew packages"
+brew upgrade
+
+echo "==> Updating Neovim plugins"
+nvim --headless "+Lazy! update" +qa
+
+echo "==> Marking Things 3 task done: $task_title"
+
+task_id=$(
+	things3 today --json |
+		jq -r --arg title "$task_title" \
+			'.[] | select(.title == $title and .status == "incomplete") | .id' |
+		head -n1
+)
+
+if [[ -z "$task_id" ]]; then
+	echo "No open \"$task_title\" task in Today, nothing to mark"
+	exit 0
+fi
+
+things3 mark "$task_id" --done
+echo "Done"
