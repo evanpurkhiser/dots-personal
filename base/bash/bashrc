@@ -18,7 +18,7 @@ fi
 hash tmux 2>/dev/null &&
 	[ -z "$TMUX" ] &&
 	[ -z "$SSH_CLIENT" ] &&
-	exec tmux -f "$XDG_CONFIG_HOME/tmux/tmux.conf" attach
+	exec tmux -f "$XDG_CONFIG_HOME/tmux/tmux.conf" new-session -A -s main
 
 # Bash options
 shopt -s cdspell        # autocorrects cd misspellings
