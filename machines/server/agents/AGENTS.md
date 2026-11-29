@@ -53,6 +53,14 @@ git push
 
 ## Pull Requests
 
+Include each distinct Codex thread link from the PR's commits in the body.
+Set `base` and `head` to the PR's base and head refs, then extract the links.
+
+```sh
+git log --format=%B "$base..$head" -- |
+  awk '/^\[Codex Thread\]\(codex:\/\/threads\/[[:xdigit:]-]+\)$/ && !seen[$0]++'
+```
+
 When opening a pull request from Codex,
 end the body with this Linear attribution.
 
