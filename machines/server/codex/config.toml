@@ -2,5 +2,8 @@ sandbox_mode = "danger-full-access"
 model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 
+[shell_environment_policy.set]
+EVAN_GIT_REQUIRE_WORKTREE = "1"
+
 [projects."/home/evan"]
 trust_level = "trusted"
