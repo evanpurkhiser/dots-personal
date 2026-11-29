@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+
+real_git=/usr/bin/git
+
+if [[ ${EVAN_GIT_REQUIRE_WORKTREE:-} != 1 ]]; then
+	exec "$real_git" "$@"
+fi
+
+args=("$@")
+
+# Only options that take a separate argument need special handling.
+for ((command_index = 0; command_index < $#; command_index++)); do
+	case "${args[command_index]}" in
+	-C | -c | --attr-source | --config-env | --git-dir | --namespace | --shallow-file | --work-tree)
+		((command_index += 1))
+		;;
+	-h | -v | --help | --version) exec "$real_git" "$@" ;;
+	-*) ;;
+	*) break ;;
+	esac
+done
+
+# The shared Git config defines co as checkout.
+command=${args[command_index]:-}
+case "$command" in
+checkout | co | switch) ;;
+*) exec "$real_git" "$@" ;;
+esac
+
+first_arg=${args[command_index + 1]:-}
+if [[ $first_arg == -h || $first_arg == --help || ($command != switch && $first_arg == -- && $# -gt $((command_index + 2))) ]]; then
+	exec "$real_git" "$@"
+fi
+
+is_protected_checkout() {
+	local root origin git_dir common_dir
+	root=$("$real_git" "$@" rev-parse --show-toplevel 2>/dev/null) || return 1
+	[[ $root == "$EVANS_WORKSPACE/"* || $root == "$HOME/.local/etc" ]] || return 1
+
+	# The server Git config rewrites GitHub SSH URLs to HTTPS.
+	origin=$("$real_git" "$@" remote get-url origin 2>/dev/null) || return 1
+	[[ ${origin,,} == https://github.com/evanpurkhiser/* ]] || return 1
+
+	git_dir=$("$real_git" "$@" rev-parse --absolute-git-dir) || return 1
+	common_dir=$("$real_git" "$@" rev-parse --path-format=absolute --git-common-dir) || return 1
+	[[ $git_dir -ef $common_dir ]]
+}
+
+if is_protected_checkout "${args[@]:0:command_index}"; then
+	cat >&2 <<'EOF'
+git: Use a linked worktree for branch changes in this checkout.
+For a new feature, fetch origin and run
+  git worktree add --no-track -b <branch> <path> origin/main
+Use the repository's remote default if it differs. For files, use git restore.
+EOF
+	exit 1
+fi
+
+exec "$real_git" "$@"
