@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+ln -sfnT git.sh git
