@@ -37,8 +37,7 @@ is_protected_checkout() {
 	root=$("$real_git" "$@" rev-parse --show-toplevel 2>/dev/null) || return 1
 	[[ $root == "$EVANS_WORKSPACE/"* || $root == "$HOME/.local/etc" ]] || return 1
 
-	origin=$("$real_git" "$@" config --get-all remote.origin.url) || return 1
-	origin=${origin%%$'\n'*}
+	IFS= read -r -d '' origin < <("$real_git" "$@" config --null --get-all remote.origin.url) || return 1
 
 	case "${origin,,}" in
 	https://github.com/evanpurkhiser/* | git@github.com:evanpurkhiser/* | \
