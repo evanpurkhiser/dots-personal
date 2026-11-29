@@ -1,0 +1,33 @@
+#!/bin/sh
+
+thread_id=${CODEX_THREAD_ID:-}
+[ "${#thread_id}" -eq 36 ] || exit 0
+
+printf '%s\n' "$thread_id" | LC_ALL=C grep -Eq '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || exit 0
+
+scissors=$(printf '%s\n' '------------------------ >8 ------------------------' | git stripspace --comment-lines) || exit 1
+message=$(awk -v scissors="$scissors" '$0 == scissors {exit} {print}' "$1" | git stripspace --strip-comments) || exit 1
+[ -n "$message" ] || exit 0
+
+link="[Codex Thread](codex://threads/$thread_id)"
+grep -Fxq -- "$link" "$1" && exit 0
+
+temporary=$(mktemp "$1.XXXXXX") || exit 1
+trap 'rm -f "$temporary"' EXIT
+
+awk -v link="$link" -v scissors="$scissors" '
+  function print_link() {
+    if (previous != "") print ""
+    print link
+  }
+
+  !inserted && $0 == scissors {
+    print_link()
+    print ""
+    inserted = 1
+  }
+
+  { print; previous = $0 }
+
+  END { if (!inserted) print_link() }
+' "$1" >"$temporary" && cat "$temporary" >"$1"
