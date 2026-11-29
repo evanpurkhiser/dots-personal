@@ -6,7 +6,8 @@ All Evan repositories on this machine are checked out in `~/workspace`.
 
 ## Feature worktrees
 
-Start new feature branches in a linked worktree from the freshly fetched remote
+For repos with `origin` under `github.com/evanpurkhiser`,
+start new feature branches in a linked worktree from the freshly fetched remote
 default branch.
 Leave the primary checkout on its default branch.
 
@@ -15,8 +16,7 @@ git fetch origin &&
   git worktree add --no-track -b my-change ~/worktrees/project/my-change origin/main
 ```
 
-Use `origin/master` for Sentry and the repository's remote default
-for other exceptions.
+Use the repository's remote default branch if it differs from `origin/main`.
 Reuse an existing worktree when continuing work on its branch.
 
 ## Development services
