@@ -18,8 +18,8 @@ brew: Remove rustup from brew
 
 ### Known components
 
-`ack`, `agents`, `alacritty`, `ansible`, `atuin`, `bash`, `bspwm`, `brew`,
-`build`, `claude`, `compton`, `direnv`, `docs`, `dots`, `download`,
-`fontconfig`, `fzf`, `git`, `github`, `gnupg`, `gtk`, `hammerspoon`, `init`,
-`karabiner`, `lsd`, `lua`, `mpv`, `npm`, `nvim`, `prek`, `pulse`, `rg`,
-`server-admin`, `ssh`, `sxhkd`, `systemd`, `tmux`, `transmission`, `vim`
+`ack`, `agents`, `ansible`, `atuin`, `bash`, `bspwm`, `brew`, `build`, `claude`,
+`compton`, `direnv`, `docs`, `dots`, `download`, `fontconfig`, `fzf`, `ghostty`,
+`git`, `github`, `gnupg`, `gtk`, `hammerspoon`, `init`, `karabiner`, `lsd`,
+`lua`, `mpv`, `npm`, `nvim`, `prek`, `pulse`, `rg`, `server-admin`, `ssh`,
+`sxhkd`, `systemd`, `tmux`, `transmission`, `vim`
