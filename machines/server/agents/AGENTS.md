@@ -51,6 +51,16 @@ ssh-agent-ctx "Sign the main update" -- git sign-stack
 git push
 ```
 
+## Pull Requests
+
+Include each distinct Codex thread link from the PR's commits in the body.
+Set `base` and `head` to the PR's base and head refs, then extract the links.
+
+```sh
+git log --format=%B "$base..$head" -- |
+  awk '/^\[Codex Thread\]\(codex:\/\/threads\/[[:xdigit:]-]+\)$/ && !seen[$0]++'
+```
+
 ## SSH and Sudo Authentication
 
 Commands expected to use Evan's SSH agent must run through `ssh-agent-ctx` with

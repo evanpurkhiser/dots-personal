@@ -91,3 +91,7 @@
 [init]
   defaultBranch = main
   templateDir = ~/.config/git/template
+
+[hook "add-codex-thread-link"]
+  event = commit-msg
+  command = "\"${XDG_CONFIG_HOME:-$HOME/.config}/git/hooks/add-codex-thread-link\""
