@@ -6,10 +6,14 @@ export default {
   },
   handlers: [
     {
-      match: (url) =>
-        ["linear.review", "linear.app"].includes(url.hostname) &&
-        url.searchParams.get("noRedirect") !== "1" &&
-        !(url.hostname === "linear.app" && /^\/docs(?:\/|$)/.test(url.pathname)),
+      match: (url) => {
+        const isLinearLink = ["linear.review", "linear.app"].includes(url.hostname);
+        const prefersBrowser = url.searchParams.get("noRedirect") === "1";
+        const isDocumentation =
+          url.hostname === "linear.app" && /^\/docs(?:\/|$)/.test(url.pathname);
+
+        return isLinearLink && !prefersBrowser && !isDocumentation;
+      },
       browser: "com.linear",
     },
   ],
