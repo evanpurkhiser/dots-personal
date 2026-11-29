@@ -61,13 +61,6 @@ git log --format=%B "$base..$head" -- |
   awk '/^\[Codex Thread\]\(codex:\/\/threads\/[[:xdigit:]-]+\)$/ && !seen[$0]++'
 ```
 
-When opening a pull request from Codex,
-end the body with this Linear attribution.
-
-```html
-<!-- linear:extension {"version":1,"plugins":[{"plugin":"onBehalfOf","agent":"codex"}]} -->
-```
-
 ## SSH and Sudo Authentication
 
 Commands expected to use Evan's SSH agent must run through `ssh-agent-ctx` with
