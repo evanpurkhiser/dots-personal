@@ -37,9 +37,14 @@ is_protected_checkout() {
 	root=$("$real_git" "$@" rev-parse --show-toplevel 2>/dev/null) || return 1
 	[[ $root == "$EVANS_WORKSPACE/"* || $root == "$HOME/.local/etc" ]] || return 1
 
-	# The server Git config rewrites GitHub SSH URLs to HTTPS.
-	origin=$("$real_git" "$@" remote get-url origin 2>/dev/null) || return 1
-	[[ ${origin,,} == https://github.com/evanpurkhiser/* ]] || return 1
+	origin=$("$real_git" "$@" config --get-all remote.origin.url) || return 1
+	origin=${origin%%$'\n'*}
+
+	case "${origin,,}" in
+	https://github.com/evanpurkhiser/* | git@github.com:evanpurkhiser/* | \
+		ssh://git@github.com/evanpurkhiser/* | git://github.com/evanpurkhiser/*) ;;
+	*) return 1 ;;
+	esac
 
 	git_dir=$("$real_git" "$@" rev-parse --absolute-git-dir) || return 1
 	common_dir=$("$real_git" "$@" rev-parse --path-format=absolute --git-common-dir) || return 1
