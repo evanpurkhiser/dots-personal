@@ -34,3 +34,5 @@ profiles:
   server:
     - common/development
     - machines/server
+  vps:
+    - common/development
