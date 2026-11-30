@@ -1,0 +1,13 @@
+#!/bin/bash
+
+SHELL=${SHELL:-/bin/bash}
+source "$HOME/.config/bash/environment" || exit
+
+names=(CODEX_HOME)
+for name in "${names[@]}"; do
+	if [[ -n ${!name} ]]; then
+		/bin/launchctl setenv "$name" "${!name}" || exit
+	else
+		/bin/launchctl unsetenv "$name" || exit
+	fi
+done
