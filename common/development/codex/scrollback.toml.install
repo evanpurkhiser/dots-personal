@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+config=config.toml
+
+if [[ ! -e "$config" ]]; then
+	(
+		umask 077
+		cat scrollback.toml >"$config"
+	)
+	exit
+fi
+
+updated=$(mktemp .config.toml.XXXXXX)
+trap 'rm -f "$updated"' EXIT
+cp -p "$config" "$updated"
+
+awk '
+	NR == FNR {
+		if (FNR == 2) setting = $0
+		next
+	}
+	/^[[:space:]]*\[[[:space:]]*(tui|"tui"|\047tui\047)[[:space:]]*\][[:space:]]*(#.*)?$/ {
+		in_tui = 1
+		found_tui = 1
+		print
+		print setting
+		next
+	}
+	/^[[:space:]]*\[/ { in_tui = 0 }
+	in_tui && /^[[:space:]]*(alternate_screen|"alternate_screen"|\047alternate_screen\047)[[:space:]]*=/ { next }
+	{ print }
+	END {
+		if (!found_tui) {
+			if (FNR) print ""
+			print "[tui]"
+			print setting
+		}
+	}
+' scrollback.toml "$config" >"$updated"
+
+if ! cmp -s "$config" "$updated"; then
+	mv "$updated" "$config"
+fi
