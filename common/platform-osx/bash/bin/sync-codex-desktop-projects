@@ -1,0 +1,431 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["websockets>=15,<18"]
+# ///
+
+"""Add a remote daemon's projects to Codex Desktop's macOS sidebar.
+
+Usage (from a terminal outside Desktop):
+    sync-codex-desktop-projects server          # Preview missing projects
+    sync-codex-desktop-projects server --apply  # Back up, quit, sync, and reopen
+
+Requires SSH access to a running daemon already connected in Desktop.
+Existing registrations, labels, and IDs are preserved. Backups are saved beside
+Desktop's SQLite state. A fully synced host leaves both the app and state alone.
+Use --remote-socket, --state, or --app to override automatic path discovery.
+"""
+
+import argparse
+import json
+import os
+import plistlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from websockets.exceptions import WebSocketException
+from websockets.sync.client import ClientConnection, unix_connect
+
+
+class Error(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Project:
+    name: str
+    path: str
+
+
+def record(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise Error("Expected a JSON object")
+    return value
+
+
+def nonempty(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise Error("Expected a nonempty string")
+    return value
+
+
+class Rpc:
+    def __init__(self, connection: ClientConnection):
+        self.connection = connection
+        self.request_id = 0
+
+    def call(self, method: str, params: object = None) -> dict:
+        self.request_id += 1
+        self.connection.send(
+            json.dumps({"id": self.request_id, "method": method, "params": params})
+        )
+        deadline = time.monotonic() + 30
+        while True:
+            message = record(
+                json.loads(
+                    self.connection.recv(timeout=max(0, deadline - time.monotonic()))
+                )
+            )
+            if message.get("id") != self.request_id:
+                continue
+            if "error" in message:
+                raise Error(f"{method}: {message['error']}")
+            return record(message.get("result"))
+
+
+def ssh(host: str) -> list[str]:
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host]
+
+
+def remote_socket(host: str) -> str:
+    # Noninteractive SSH shells may omit CODEX_HOME; accept only one live socket.
+    script = """import json, os
+from pathlib import Path
+home = os.environ.get("CODEX_HOME")
+roots = [Path(home)] if home else [Path(os.environ.get("XDG_CONFIG_HOME", Path.home()/".config"))/"codex", Path.home()/".codex"]
+paths = {str((root/"app-server-control/app-server-control.sock").resolve()) for root in roots if (root/"app-server-control/app-server-control.sock").is_socket()}
+if len(paths) != 1:
+    raise SystemExit("Expected one daemon socket; pass --remote-socket")
+print(json.dumps(paths.pop()))
+"""
+    result = subprocess.run(
+        ssh(host) + ["python3 -"],
+        input=script,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    return nonempty(json.loads(result.stdout))
+
+
+@contextmanager
+def remote_connection(host: str, path: str):
+    if not path.startswith("/") or any(c in path for c in ":\r\n"):
+        raise Error("Remote socket must be an absolute path without colons or newlines")
+    with tempfile.TemporaryDirectory(prefix="codex-sync-", dir="/tmp") as directory:
+        local = Path(directory) / "daemon.sock"
+        command = ssh(host)
+        command[1:1] = ["-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{local}:{path}"]
+        with subprocess.Popen(command) as tunnel:
+            try:
+                deadline = time.monotonic() + 15
+                while not local.is_socket():
+                    if tunnel.poll() is not None or time.monotonic() >= deadline:
+                        raise Error(
+                            "SSH tunnel failed; check SSH/1Password authentication"
+                        )
+                    time.sleep(0.1)
+                with unix_connect(
+                    str(local), compression=None, open_timeout=10, close_timeout=2
+                ) as connection:
+                    yield connection
+            finally:
+                tunnel.terminate()
+                try:
+                    tunnel.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    tunnel.kill()
+                    tunnel.wait()
+
+
+def fetch_projects(host: str, path: str) -> tuple[str, list[Project]]:
+    with remote_connection(host, path) as connection:
+        rpc = Rpc(connection)
+        rpc.call(
+            "initialize",
+            {
+                "clientInfo": {"name": "sync-codex-desktop-projects", "version": "1.0"},
+                "capabilities": {"experimentalApi": True},
+            },
+        )
+        connection.send(json.dumps({"method": "initialized"}))
+        status = rpc.call("remoteControl/status/read")
+        environment = nonempty(status.get("environmentId"))
+        if not environment.startswith("env_"):
+            raise Error("Unexpected remote-control environment ID")
+        print(f"Remote: {status.get('serverName')} ({environment})")
+        projects = []
+        cursor = None
+        seen = set()
+        while True:
+            page = rpc.call("project/list", {"limit": 100, "cursor": cursor})
+            if not isinstance(page.get("data"), list):
+                raise Error("Invalid project/list response")
+            for value in page["data"]:
+                project = record(value)
+                name = nonempty(project.get("name"))
+                roots = project.get("roots")
+                if not isinstance(roots, list) or len(roots) != 1:
+                    raise Error(
+                        f"{name}: Desktop remote projects require exactly one root"
+                    )
+                root = nonempty(record(roots[0]).get("path"))
+                if not root.startswith("/"):
+                    raise Error(f"{name}: expected an absolute remote root")
+                projects.append(Project(name, root))
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return f"remote-control:{environment}", projects
+            cursor = nonempty(cursor)
+            if cursor in seen:
+                raise Error("Repeated project/list cursor")
+            seen.add(cursor)
+
+
+def read_registrations(connection: sqlite3.Connection) -> list[dict]:
+    row = connection.execute(
+        "SELECT value FROM settings WHERE scope='global' AND key='remote-projects'"
+    ).fetchone()
+    if row is None:
+        raise Error("Desktop has no remote-projects state; add a remote project first")
+    entries = json.loads(row[0])
+    if not isinstance(entries, list):
+        raise Error("Unexpected Desktop remote-projects schema")
+    for entry in entries:
+        entry = record(entry)
+        for key in ("id", "hostId", "remotePath", "label"):
+            nonempty(entry.get(key))
+    return entries
+
+
+def ensure_known_host(
+    connection: sqlite3.Connection, host_id: str, entries: list[dict]
+):
+    if any(entry["hostId"] == host_id for entry in entries):
+        return
+    for key, raw in connection.execute(
+        "SELECT key,value FROM settings WHERE scope='global' AND key LIKE 'electron-account-remote-preference:%'"
+    ):
+        value = json.loads(raw)
+        if ":selected-remote-host-id:" in key and value == host_id:
+            return
+        if (
+            ":remote-connection-auto-connect-by-host-id:" in key
+            and isinstance(value, dict)
+            and host_id in value
+        ):
+            return
+    raise Error("Desktop does not know this daemon host; connect it in Desktop first")
+
+
+def merge_projects(
+    entries: list[dict], host_id: str, projects: list[Project]
+) -> list[dict]:
+    existing = {
+        (entry["hostId"], entry["remotePath"].rstrip("/") or "/") for entry in entries
+    }
+    additions = []
+    for project in projects:
+        key = (host_id, project.path.rstrip("/") or "/")
+        if key in existing:
+            continue
+        additions.append(
+            {
+                "id": str(uuid.uuid4()),
+                "hostId": host_id,
+                "remotePath": project.path,
+                "label": project.name,
+            }
+        )
+        existing.add(key)
+    return entries + additions
+
+
+def processes() -> dict[int, tuple[int, str]]:
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return {
+        int(pid): (int(parent), command)
+        for line in result.stdout.splitlines()
+        for pid, parent, command in [line.strip().split(None, 2)]
+    }
+
+
+def desktop_running(app: Path) -> bool:
+    prefix = str(app / "Contents") + "/"
+    return any(
+        command.startswith(prefix)
+        and "browser_crashpad_handler" not in command
+        and "/Resources/cua_node/" not in command
+        for _, command in processes().values()
+    )
+
+
+def ensure_terminal(app: Path):
+    tree = processes()
+    pid = os.getppid()
+    while pid in tree:
+        parent, command = tree[pid]
+        if command.startswith(str(app / "Contents") + "/"):
+            raise Error(
+                "Run --apply from a terminal outside Desktop so it survives quitting the app"
+            )
+        pid = parent
+
+
+def ensure_closed(app: Path, state: Path):
+    if desktop_running(app):
+        raise Error("Desktop is still running; state untouched")
+    paths = [
+        str(p)
+        for p in (state, Path(str(state) + "-wal"), Path(str(state) + "-shm"))
+        if p.exists()
+    ]
+    result = subprocess.run(
+        ["lsof", "-t", *paths], capture_output=True, text=True, check=False
+    )
+    if result.returncode not in (0, 1) or result.stdout.strip():
+        raise Error("Desktop state is still open; state untouched")
+
+
+def apply(state: Path, app: Path, host_id: str, projects: list[Project]):
+    ensure_terminal(app)
+    was_running = desktop_running(app)
+    try:
+        if was_running:
+            subprocess.run(
+                ["osascript", "-e", 'tell application id "com.openai.codex" to quit'],
+                check=True,
+                timeout=30,
+            )
+            deadline = time.monotonic() + 45
+            while desktop_running(app) and time.monotonic() < deadline:
+                time.sleep(0.5)
+        ensure_closed(app, state)
+        backup = state.with_name(
+            f"{state.name}.backup-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}"
+        )
+        with (
+            closing(
+                sqlite3.connect(f"{state.as_uri()}?mode=rw", uri=True)
+            ) as connection,
+            connection,
+        ):
+            with closing(sqlite3.connect(backup)) as destination:
+                connection.backup(destination)
+            print(f"Backup: {backup}", flush=True)
+            if desktop_running(app):
+                raise Error("Desktop reopened; state untouched")
+            connection.execute("BEGIN IMMEDIATE")
+            entries = read_registrations(connection)
+            ensure_known_host(connection, host_id, entries)
+            merged = merge_projects(entries, host_id, projects)
+            connection.execute(
+                "UPDATE settings SET value=? WHERE scope='global' AND key='remote-projects'",
+                (json.dumps(merged, separators=(",", ":")),),
+            )
+            if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise Error("Database integrity check failed; transaction rolled back")
+            connection.commit()
+            print(f"Added {len(merged) - len(entries)} Desktop projects.", flush=True)
+    finally:
+        if was_running:
+            subprocess.run(["open", str(app)], check=True)
+
+
+def default_state() -> Path:
+    home = Path(
+        os.environ.get(
+            "CODEX_HOME",
+            Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "codex",
+        )
+    )
+    return home / ".codex-global-state.sqlite"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("host", help="SSH host for the remote daemon")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="back up and edit state, quitting and reopening Desktop if running",
+    )
+    parser.add_argument(
+        "--remote-socket",
+        help="remote daemon Unix socket (otherwise discovered over SSH)",
+    )
+    parser.add_argument(
+        "--state",
+        type=Path,
+        default=default_state(),
+        help="Desktop global-state SQLite file",
+    )
+    parser.add_argument(
+        "--app",
+        type=Path,
+        help="Desktop app bundle (otherwise discovered in /Applications)",
+    )
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        raise Error("This command supports macOS Desktop")
+    if args.host.startswith("-"):
+        raise Error("Expected an SSH host, not an SSH option")
+    state = args.state.expanduser().resolve(strict=True)
+    host_id, projects = fetch_projects(
+        args.host, args.remote_socket or remote_socket(args.host)
+    )
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as connection:
+        entries = read_registrations(connection)
+        ensure_known_host(connection, host_id, entries)
+    merged = merge_projects(entries, host_id, projects)
+    additions = merged[len(entries) :]
+    print(f"{len(projects)} remote projects; {len(additions)} missing from Desktop.")
+    for entry in additions:
+        print(f"  + {entry['label']}: {entry['remotePath']}")
+    if not additions:
+        return
+    if not args.apply:
+        print("Preview only. Run again with --apply to sync.")
+        return
+    candidates = (
+        [args.app]
+        if args.app
+        else [Path("/Applications/ChatGPT.app"), Path("/Applications/Codex.app")]
+    )
+    apps = [
+        p
+        for p in candidates
+        if p.is_dir()
+        and plistlib.loads((p / "Contents/Info.plist").read_bytes()).get(
+            "CFBundleIdentifier"
+        )
+        == "com.openai.codex"
+    ]
+    if len(apps) != 1:
+        raise Error("Expected one Desktop app bundle; pass --app")
+    apply(state, apps[0], host_id, projects)
+    with closing(sqlite3.connect(f"{state.as_uri()}?mode=ro", uri=True)) as connection:
+        saved = read_registrations(connection)
+    if merge_projects(saved, host_id, projects) != saved:
+        raise Error("Post-sync verification failed")
+    print(f"Verified all {len(projects)} remote projects are registered.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (
+        Error,
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+        WebSocketException,
+    ) as error:
+        sys.exit(f"Error: {error}")
