@@ -63,6 +63,7 @@ export TS_NODE_HISTORY="$XDG_STATE_HOME"/ts_node_repl_history
 
 # NPM tool configuration
 export NPM_CONFIG_USERCONFIG="$XDG_CONFIG_HOME/npm/npmrc"
+export npm_config_cache="${npm_config_cache:-${NPM_CONFIG_CACHE:-$XDG_CACHE_HOME/npm}}"
 export PATH="$PATH:$HOME/.local/lib/nodejs/bin"
 
 # Babel cache
