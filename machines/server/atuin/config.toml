@@ -1,3 +1,6 @@
 [daemon]
 enabled = true
 autostart = false
+
+[logs]
+dir = "~/.local/state/atuin/logs"
