@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+
+# Apply the terminal type to the running server for panes opened after install.
+tmux -N show-options -gqv default-terminal >/dev/null 2>&1 || exit 0
+tmux -N source-file "$PWD/terminal.conf"
