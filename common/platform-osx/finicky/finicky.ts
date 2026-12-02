@@ -1,5 +1,7 @@
+import { defaultBrowser } from "./defaults.js";
+
 export default {
-  defaultBrowser: "Arc",
+  defaultBrowser,
   options: {
     keepRunning: true,
     hideIcon: true,
