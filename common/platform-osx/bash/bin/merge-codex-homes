@@ -1,0 +1,737 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# ///
+
+"""Merge ~/.codex into ~/.config/codex on the same Mac.
+
+Usage (quit Desktop and all CLI sessions first):
+    merge-codex-homes --dry-run
+    merge-codex-homes --apply
+    merge-codex-homes --desktop-only
+    merge-codex-homes --rollback ~/.config/codex.pre-merge-TIMESTAMP
+
+The full merge requires matching state_5.sqlite and thread_history_1.sqlite
+schemas and disjoint thread IDs. It stages and verifies the merged home before
+an atomic directory swap, retaining the previous target as a rollback copy.
+The source home remains in place, including worktrees referenced by old chats.
+
+--desktop-only restores the source's Desktop preferences, catalog, and local
+remote-control identity after a thread merge. It overwrites matching target
+settings and is intended for recovery on the same Mac.
+"""
+
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import tomllib
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+
+OLD = Path.home() / ".codex"
+TARGET_HOME = Path.home() / ".config/codex"
+STATE = "state_5.sqlite"
+HISTORY = "thread_history_1.sqlite"
+HISTORY_TABLES = (
+    "thread_history_projection_state",
+    "thread_turns",
+    "thread_items",
+    "thread_realtime_items",
+)
+STATE_TABLES = (
+    "thread_sections",
+    "projects",
+    "project_roots",
+    "project_idempotency_keys",
+    "threads",
+    "thread_attachments",
+    "thread_dynamic_tools",
+    "thread_read_receipts",
+    "thread_spawn_edges",
+    "guardian_review_feedback",
+)
+ASSETS = (
+    "sessions",
+    "archived_sessions",
+    "attachments",
+    "generated_images",
+    "automations",
+    "rules",
+    "skills",
+    "visualizations",
+    "dictation-history",
+)
+PRESERVE_TARGET_ASSETS = {"automations", "rules", "skills"}
+
+
+def stopped():
+    active = []
+    for name in ("ChatGPT", "Codex", "codex"):
+        result = subprocess.run(
+            ["/usr/bin/pgrep", "-ix", name], capture_output=True, text=True, check=False
+        )
+        if result.returncode not in (0, 1):
+            raise RuntimeError(f"Could not inspect processes for {name}")
+        active.extend(f"{name} PID {pid}" for pid in result.stdout.split())
+    if active:
+        raise RuntimeError(
+            "Quit ChatGPT and exit all Codex sessions first. "
+            "Still running: " + ", ".join(active)
+        )
+
+
+def read_db(path):
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+
+
+def schema(conn, namespace):
+    return dict(
+        conn.execute(
+            f"SELECT name, sql FROM {namespace}.sqlite_schema "
+            "WHERE type IN ('table','view','index','trigger') AND sql IS NOT NULL"
+        )
+    )
+
+
+def rewrite(value, source, target):
+    return (
+        value.replace(str(source) + "/", str(target) + "/")
+        if value != str(source)
+        else str(target)
+    )
+
+
+def merge_database(source, original, stage, filename, tables):
+    path = stage / filename
+    with sqlite3.connect(path.as_uri(), uri=True) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "ATTACH DATABASE ? AS old", ((source / filename).as_uri() + "?mode=ro",)
+        )
+        if schema(conn, "main") != schema(conn, "old"):
+            raise RuntimeError(f"Schema mismatch in {filename}")
+        migrations = (
+            "SELECT version, checksum FROM {}._sqlx_migrations ORDER BY version"
+        )
+        if (
+            conn.execute(migrations.format("main")).fetchall()
+            != conn.execute(migrations.format("old")).fetchall()
+        ):
+            raise RuntimeError(f"Migration checksum mismatch in {filename}")
+
+        with conn:
+            for table in tables:
+                if table == "thread_sections":
+                    conflicts = conn.execute(
+                        "SELECT o.id FROM old.thread_sections o JOIN main.thread_sections m USING(id) "
+                        "WHERE o.name IS NOT m.name OR o.appearance IS NOT m.appearance"
+                    ).fetchall()
+                    if conflicts:
+                        raise RuntimeError("Conflicting thread sections")
+                    conn.execute(
+                        "INSERT INTO main.thread_sections SELECT * FROM old.thread_sections "
+                        "WHERE id NOT IN (SELECT id FROM main.thread_sections)"
+                    )
+                elif table == "threads":
+                    conn.create_function(
+                        "relocate",
+                        1,
+                        lambda path: rewrite(path, source, original) if path else path,
+                    )
+                    cols = [
+                        row[1]
+                        for row in conn.execute("PRAGMA main.table_info(threads)")
+                    ]
+                    values = [
+                        f'relocate("{col}")' if col == "rollout_path" else f'"{col}"'
+                        for col in cols
+                    ]
+                    conn.execute(
+                        "INSERT INTO main.threads SELECT "
+                        + ", ".join(values)
+                        + " FROM old.threads"
+                    )
+                else:
+                    conn.execute(
+                        f'INSERT INTO main."{table}" SELECT * FROM old."{table}"'
+                    )
+
+            if conn.execute("PRAGMA main.foreign_key_check").fetchone():
+                raise RuntimeError(f"Foreign-key check failed in {filename}")
+            if conn.execute("PRAGMA main.integrity_check").fetchall() != [("ok",)]:
+                raise RuntimeError(f"Integrity check failed in {filename}")
+        conn.execute("DETACH DATABASE old")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def copy_assets(source, target, kind):
+    if source.is_dir() and not source.is_symlink() and not target.is_symlink():
+        target.mkdir(exist_ok=True, mode=0o700)
+        for entry in source.iterdir():
+            copy_assets(entry, target / entry.name, kind)
+        return
+    if not os.path.lexists(target):
+        if source.is_symlink():
+            target.symlink_to(os.readlink(source))
+        elif source.is_file():
+            shutil.copy2(source, target)
+        else:
+            raise RuntimeError(f"Unexpected asset type: {source}")
+        return
+    if (
+        source.is_symlink()
+        and target.is_symlink()
+        and os.readlink(source) == os.readlink(target)
+    ):
+        return
+    if (
+        source.is_file()
+        and target.is_file()
+        and not (source.is_symlink() or target.is_symlink())
+    ):
+        import filecmp
+
+        if filecmp.cmp(source, target, shallow=False):
+            return
+    if kind in PRESERVE_TARGET_ASSETS:
+        print(f"Keeping shared {kind} entry: {target.name}")
+        return
+    raise RuntimeError(f"Conflicting {kind} entry: {target.name}")
+
+
+def merge_jsonl(source, stage, filename):
+    def read(root):
+        path = root / filename
+        if not path.exists():
+            return []
+        return [
+            json.loads(line) for line in path.read_text().splitlines() if line.strip()
+        ]
+
+    old, current = read(source), read(stage)
+    if not old:
+        return
+    if filename == "session_index.jsonl":
+        current_ids = {row["id"] for row in current}
+        merged = [row for row in old if row["id"] not in current_ids] + current
+    else:
+        merged = sorted(old + current, key=lambda row: row["ts"])
+    (stage / filename).write_text("".join(json.dumps(row) + "\n" for row in merged))
+    print(f"Merged {filename}: {len(merged)} entries")
+
+
+DESKTOP_PREFERENCES = {
+    "app-shell-file-tree-open",
+    "app-shell-summary-panel-pinned",
+    "avatar-overlay-activity-pills-visible",
+    "codex-sidebar-sort-mode-v1",
+    "composer-auto-context-enabled",
+    "composer-model-picker-menu-view-v1",
+    "composer-model-picker-selection-mode-v1",
+    "desktop-link-default-destination",
+    "diff-filter",
+    "editorDiffViewMode",
+    "hideDiffWhitespace",
+    "load-full-files",
+    "markdownCodeBlockWordWrap",
+    "wordDiffsEnabled.2",
+    "wrapCodeDiff.2",
+    "electron-avatar-overlay-bounds",
+    "electron-avatar-overlay-open",
+    "electron-initial-follow-up-queue-mode",
+    "electron-main-window-bounds",
+    "flat-project-sidebar-preferences-v1",
+    "pinned-sidebar-sort-mode-v1",
+    "quick-chat-size-v1",
+    "sidebar-width",
+    "sidebar-priority-show-pinned-v1",
+    "sidebar-priority-show-priority-v1",
+    "sidebar-priority-show-scheduled-v1",
+    "sidebar-project-list-expanded-v1",
+    "unified-floating-composer-dock-position-v1",
+}
+DESKTOP_COLLECTIONS = {
+    "app-server-pinned-thread-order-v1",
+    "local-projects",
+    "pinned-project-ids",
+    "pinned-thread-ids",
+    "project-appearances",
+    "project-order",
+    "sidebar-collapsed-groups",
+    "sidebar-collapsed-sections-v1",
+    "sidebar-custom-sections-v3",
+    "sidebar-project-thread-orders",
+    "unified-sidebar-pinned-order-v1",
+    "unified-sidebar-project-order-v1",
+}
+
+
+def desktop_settings(source, original, stage):
+    def selected(key):
+        return (
+            key in DESKTOP_PREFERENCES
+            or key in DESKTOP_COLLECTIONS
+            or key.startswith(
+                ("aeon-appearance-v2:", "sidebar-project-expanded-v1-codex:")
+            )
+        )
+
+    def combine(key, old, current):
+        if key in DESKTOP_COLLECTIONS:
+            if isinstance(old, dict) and isinstance(current, dict):
+                return {**old, **current}
+            if isinstance(old, list) and isinstance(current, list):
+                return current + [item for item in old if item not in current]
+        return current
+
+    filename = ".codex-global-state.sqlite"
+    if (source / filename).is_file():
+        if not (stage / filename).is_file():
+            raise RuntimeError(
+                "Launch the desktop app once against the shared home before merging preferences"
+            )
+        changed = 0
+        with (
+            read_db(source / filename) as old,
+            sqlite3.connect(stage / filename) as new,
+        ):
+            if schema(old, "main") != schema(new, "main"):
+                raise RuntimeError("Desktop settings schema mismatch")
+            for scope, key, value in old.execute(
+                "SELECT scope, key, value FROM settings"
+            ):
+                if not selected(key):
+                    continue
+                value = rewrite(value, source, original)
+                existing = new.execute(
+                    "SELECT value FROM settings WHERE scope=? AND key=?", (scope, key)
+                ).fetchone()
+                if existing:
+                    if key not in DESKTOP_COLLECTIONS:
+                        continue
+                    merged = combine(key, json.loads(value), json.loads(existing[0]))
+                    if merged == json.loads(existing[0]):
+                        continue
+                    new.execute(
+                        "UPDATE settings SET value=? WHERE scope=? AND key=?",
+                        (json.dumps(merged), scope, key),
+                    )
+                else:
+                    new.execute(
+                        "INSERT INTO settings(scope,key,value) VALUES (?,?,?)",
+                        (scope, key, value),
+                    )
+                changed += 1
+            if new.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise RuntimeError("Desktop settings integrity check failed")
+        with sqlite3.connect(stage / filename) as new:
+            new.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        print(f"Merged {changed} desktop preference rows.")
+
+    filename = ".codex-global-state.json"
+    if (source / filename).is_file():
+        target = stage / filename
+        previous = json.loads((source / filename).read_text())
+        current = json.loads(target.read_text()) if target.exists() else {}
+        for key, value in previous.items():
+            if selected(key):
+                value = json.loads(rewrite(json.dumps(value), source, original))
+                current[key] = (
+                    combine(key, value, current[key]) if key in current else value
+                )
+        target.write_text(json.dumps(current, indent=2) + "\n")
+
+
+def config_merge(source, target, original):
+    with (source / "config.toml").open("rb") as file:
+        old = tomllib.load(file)
+    with target.open("rb") as file:
+        current = tomllib.load(file)
+
+    def relocated(value):
+        if isinstance(value, str) and (str(source / "worktrees") + "/") in value:
+            return value
+        if isinstance(value, dict):
+            return {key: relocated(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [relocated(item) for item in value]
+        return rewrite(value, source, original) if isinstance(value, str) else value
+
+    def combine(old, current):
+        result = old.copy()
+        for key, value in current.items():
+            if isinstance(value, dict) and isinstance(result.get(key), dict):
+                result[key] = combine(result[key], value)
+            else:
+                result[key] = value
+        return result
+
+    def toml_value(value):
+        if isinstance(value, str):
+            return json.dumps(value, ensure_ascii=False).replace(chr(127), r"\u007F")
+        if isinstance(value, bool):
+            return str(value).lower()
+        if isinstance(value, (datetime, date, time)):
+            return value.isoformat()
+        if isinstance(value, (int, float)):
+            return repr(value)
+        if isinstance(value, list):
+            return "[" + ", ".join(map(toml_value, value)) + "]"
+        if isinstance(value, dict):
+            return (
+                "{ "
+                + ", ".join(
+                    toml_value(k) + " = " + toml_value(v) for k, v in value.items()
+                )
+                + " }"
+            )
+        raise ValueError(f"Unsupported TOML value: {type(value)}")
+
+    merged = combine(relocated(old), current)
+    # Paths in the active config may have been generated before the GUI cutover.
+    merged = relocated(merged)
+    if merged.get("sqlite_home") or os.environ.get("CODEX_SQLITE_HOME"):
+        raise RuntimeError("Custom SQLite home requires a separate migration")
+    lines = []
+
+    def emit(table, path=()):
+        if path:
+            lines.append("[" + ".".join(map(toml_value, path)) + "]")
+        lines.extend(
+            toml_value(key) + " = " + toml_value(value)
+            for key, value in table.items()
+            if not isinstance(value, dict)
+        )
+        lines.append("")
+        for key, value in table.items():
+            if isinstance(value, dict):
+                emit(value, (*path, key))
+
+    emit(merged)
+    content = "\n".join(lines)
+    if tomllib.loads(content) != merged:
+        raise RuntimeError("Merged TOML failed round-trip validation")
+    target.write_text(content)
+
+
+def verify(stage, source, original):
+    with read_db(stage / STATE) as state, read_db(stage / HISTORY) as history:
+        state.execute(
+            "ATTACH DATABASE ? AS history", ((stage / HISTORY).as_uri() + "?mode=ro",)
+        )
+        thread_count = state.execute("SELECT count(*) FROM threads").fetchone()[0]
+        for table in HISTORY_TABLES:
+            orphan = state.execute(
+                f'SELECT 1 FROM history."{table}" h WHERE NOT EXISTS '
+                "(SELECT 1 FROM main.threads t WHERE t.id=h.thread_id) LIMIT 1"
+            ).fetchone()
+            if orphan:
+                raise RuntimeError(f"Orphaned history in {table}")
+        with read_db(source / STATE) as old_state:
+            for thread_id, path in old_state.execute(
+                "SELECT id, rollout_path FROM threads"
+            ):
+                if (
+                    not path
+                    or not Path(path).is_file()
+                    or not Path(path).is_relative_to(source)
+                ):
+                    continue
+                new_path = stage / Path(path).relative_to(source)
+                if (
+                    not new_path.is_file()
+                    or new_path.stat().st_size != Path(path).stat().st_size
+                ):
+                    raise RuntimeError(f"Missing or incomplete rollout for {thread_id}")
+                expected = str(original / new_path.relative_to(stage))
+                if state.execute(
+                    "SELECT rollout_path FROM threads WHERE id=?", (thread_id,)
+                ).fetchone() != (expected,):
+                    raise RuntimeError(f"Incorrect rollout path for {thread_id}")
+        turns = history.execute("SELECT count(*) FROM thread_turns").fetchone()[0]
+        items = history.execute("SELECT count(*) FROM thread_items").fetchone()[0]
+        print(f"Verified {thread_count} threads, {turns} turns, {items} items.")
+
+
+def swap(left, right):
+    # RENAME_SWAP publishes the staged directory and retains the old one in one syscall.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    if rename(os.fsencode(left), os.fsencode(right), 0x00000002) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+
+
+def clone_home(original, stage):
+    def sockets(directory, names):
+        return [
+            name
+            for name in names
+            if stat.S_ISSOCK((Path(directory) / name).lstat().st_mode)
+        ]
+
+    shutil.copytree(original, stage, symlinks=True, ignore=sockets)
+
+
+def stage_merge(source, original, stage):
+    clone_home(original, stage)
+    for filename, tables in ((STATE, STATE_TABLES), (HISTORY, HISTORY_TABLES)):
+        merge_database(source, original, stage, filename, tables)
+    for folder in ASSETS:
+        if (source / folder).is_dir():
+            copy_assets(source / folder, stage / folder, folder)
+    for filename in ("session_index.jsonl", "history.jsonl"):
+        merge_jsonl(source, stage, filename)
+    config_merge(source, stage / "config.toml", original)
+    desktop_settings(source, original, stage)
+    verify(stage, source, original)
+
+
+def stage_desktop(source, original, stage):
+    clone_home(original, stage)
+
+    settings = ".codex-global-state.sqlite"
+    with read_db(source / settings) as old, sqlite3.connect(stage / settings) as new:
+        if schema(old, "main") != schema(new, "main"):
+            raise RuntimeError("Desktop settings schema mismatch")
+        rows = old.execute("SELECT scope,key,value FROM settings").fetchall()
+        with new:
+            new.executemany(
+                "INSERT INTO settings(scope,key,value) VALUES (?,?,?) "
+                "ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",
+                (
+                    (scope, key, desktop_paths(value, source, original))
+                    for scope, key, value in rows
+                ),
+            )
+        check_database(new)
+        print(f"Restored {len(rows)} old desktop settings.")
+
+    legacy = ".codex-global-state.json"
+    if (source / legacy).is_file():
+        target = stage / legacy
+        merged = json.loads(target.read_text()) if target.exists() else {}
+        merged.update(
+            json.loads(desktop_paths((source / legacy).read_text(), source, original))
+        )
+        target.write_text(json.dumps(merged, indent=2) + "\n")
+
+    for path in sorted((source / "sqlite").glob("codex*.db")):
+        dest = stage / "sqlite" / path.name
+        staged_db = dest.with_name(dest.name + ".import")
+        with read_db(path) as old, sqlite3.connect(staged_db) as imported:
+            old.backup(imported)
+        if dest.exists():
+            with sqlite3.connect(staged_db.as_uri(), uri=True) as imported:
+                imported.execute("PRAGMA foreign_keys=ON")
+                imported.execute(
+                    "ATTACH DATABASE ? AS current", (dest.as_uri() + "?mode=ro",)
+                )
+                if schema(imported, "main") != schema(imported, "current"):
+                    raise RuntimeError(
+                        f"Desktop database schema mismatch in {path.name}"
+                    )
+                with imported:
+                    for table in (
+                        "local_thread_catalog_hosts",
+                        "local_thread_catalog",
+                        "automation_runs",
+                        "automations",
+                        "inbox_items",
+                        "thread_timeline_ledger",
+                        "live_visualization_suggestions",
+                        "local_app_server_feature_enablement",
+                        "thread_turn_summaries",
+                    ):
+                        if table in schema(imported, "main"):
+                            imported.execute(
+                                f'INSERT INTO main."{table}" SELECT * FROM current."{table}" WHERE 1 ON CONFLICT DO NOTHING'
+                            )
+                check_database(imported)
+                imported.execute("DETACH DATABASE current")
+                imported.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with sqlite3.connect(staged_db) as imported:
+            check_database(imported)
+        for suffix in ("-wal", "-shm"):
+            Path(str(dest) + suffix).unlink(missing_ok=True)
+        staged_db.replace(dest)
+
+    # Restore the old identity on the same Mac. Enrollment rows identify this
+    # Mac as a host; controller enrollments are in the desktop settings above.
+    with read_db(source / STATE) as old, sqlite3.connect(stage / STATE) as new:
+        rows = old.execute("SELECT * FROM remote_control_enrollments").fetchall()
+        cols = [
+            r[1] for r in old.execute("PRAGMA table_info(remote_control_enrollments)")
+        ]
+        if cols != [
+            r[1] for r in new.execute("PRAGMA table_info(remote_control_enrollments)")
+        ]:
+            raise RuntimeError("Remote Control enrollment schema mismatch")
+        with new:
+            new.executemany(
+                "INSERT OR REPLACE INTO remote_control_enrollments VALUES ("
+                + ", ".join("?" for _ in cols)
+                + ")",
+                rows,
+            )
+        check_database(new)
+
+    for name in (
+        "chrome-native-hosts.json",
+        "realtime-voice-continuity.json",
+        "transcription-history.jsonl",
+        "installation_id",
+        ".personality_migration",
+        ".app-server-state-reconciled-v1",
+    ):
+        old = source / name
+        if old.is_file():
+            dest = stage / name
+            if old.suffix == ".json":
+                dest.write_text(desktop_paths(old.read_text(), source, original))
+            elif name != "transcription-history.jsonl" or old.stat().st_size:
+                shutil.copy2(old, dest)
+
+    def copy_desktop_files(old, dest):
+        if old.is_dir() and not old.is_symlink() and not dest.is_symlink():
+            dest.mkdir(exist_ok=True, mode=0o700)
+            for child in old.iterdir():
+                copy_desktop_files(child, dest / child.name)
+        elif not os.path.lexists(dest):
+            if old.is_symlink():
+                dest.symlink_to(os.readlink(old))
+            elif old.is_file() and not old.name.endswith(
+                ("-wal", "-shm", ".lock", ".ipc")
+            ):
+                shutil.copy2(old, dest)
+
+    for name in (
+        "computer-use",
+        "vendor_imports",
+        "plugins",
+        "pets",
+        "memories",
+        "code-review-plugin",
+        "dictation-history",
+        "visualizations",
+    ):
+        if (source / name).is_dir():
+            copy_desktop_files(source / name, stage / name)
+
+    # Git and older threads can still address the original worktree paths.
+    if (source / "worktrees").is_dir() and not os.path.lexists(stage / "worktrees"):
+        (stage / "worktrees").symlink_to(source / "worktrees", target_is_directory=True)
+
+    with read_db(stage / "sqlite/codex.db") as c:
+        old_count = c.execute(
+            "SELECT count(*) FROM local_thread_catalog JOIN local_thread_catalog_hosts USING(host_id) "
+            "WHERE host_kind='remote-control'"
+        ).fetchone()[0]
+        print(f"Remote Control catalog entries staged: {old_count}")
+    with read_db(original / STATE) as before, read_db(stage / STATE) as after:
+        before_ids = set(before.execute("SELECT id FROM threads"))
+        after_ids = set(after.execute("SELECT id FROM threads"))
+        if before_ids != after_ids:
+            raise RuntimeError("Local thread IDs changed during desktop restore")
+        print(f"Preserved all {len(after_ids)} current local thread records.")
+
+
+def check_database(conn):
+    if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise RuntimeError("Database integrity check failed")
+    if conn.execute("PRAGMA foreign_key_check").fetchone():
+        raise RuntimeError("Database foreign-key check failed")
+
+
+def desktop_paths(value, source, original):
+    marker = str(source) + "/worktrees"
+    return marker.join(
+        part.replace(str(source) + "/", str(original) + "/")
+        for part in value.split(marker)
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--dry-run", action="store_true", help="stage and verify without swapping"
+    )
+    mode.add_argument(
+        "--apply", action="store_true", help="merge and atomically publish"
+    )
+    mode.add_argument(
+        "--desktop-only",
+        action="store_true",
+        help="restore old desktop state after the thread merge",
+    )
+    mode.add_argument(
+        "--rollback", type=Path, metavar="BACKUP", help="swap the named backup back in"
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    with (TARGET_HOME.parent / ".codex-home-merge.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stopped()
+        if not TARGET_HOME.is_dir() or TARGET_HOME.is_symlink():
+            raise RuntimeError("Expected a real directory at " + str(TARGET_HOME))
+        if args.rollback:
+            backup = args.rollback.absolute()
+            if (
+                backup.parent != TARGET_HOME.parent
+                or not backup.name.startswith("codex.pre-merge-")
+                or backup.is_symlink()
+                or not backup.is_dir()
+            ):
+                raise RuntimeError(
+                    "Expected a codex.pre-merge-* directory next to the shared home"
+                )
+            swap(TARGET_HOME, backup)
+            print(f"Rolled back. The replaced home is at {backup}")
+            return
+        if not OLD.is_dir() or OLD.is_symlink():
+            raise RuntimeError("Expected a real directory at " + str(OLD))
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        with tempfile.TemporaryDirectory(
+            prefix=".codex-staging-", dir=TARGET_HOME.parent
+        ) as scratch:
+            stage = Path(scratch) / "codex"
+            (stage_desktop if args.desktop_only else stage_merge)(
+                OLD, TARGET_HOME, stage
+            )
+            stopped()
+            if args.dry_run:
+                print("Dry run complete. Neither home was replaced.")
+                return
+            backup = TARGET_HOME.parent / f"codex.pre-merge-{stamp}"
+            stage.rename(backup)
+            swap(TARGET_HOME, backup)
+            print(
+                f"Merged home: {TARGET_HOME}\nRollback copy: {backup}\nOld source retained: {OLD}"
+            )
+            print(
+                f"Rollback after quitting both clients: python3 {Path(__file__).resolve()} --rollback {backup}"
+            )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        sqlite3.Error,
+        subprocess.CalledProcessError,
+    ) as exc:
+        raise SystemExit(f"Merge stopped: {exc}") from exc
