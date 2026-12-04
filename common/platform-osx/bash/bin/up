@@ -8,7 +8,7 @@ set -euo pipefail
 task_title="Update software packages"
 
 echo "==> Upgrading Homebrew packages"
-brew upgrade
+HOMEBREW_NO_ASK=1 brew upgrade
 
 echo "==> Updating Neovim plugins"
 nvim --headless "+Lazy! update" +qa
