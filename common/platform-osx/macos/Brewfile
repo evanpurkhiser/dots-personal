@@ -2,7 +2,7 @@ tap "evanpurkhiser/personal"
 
 cask "1password"
 cask "1password-cli"
-cask "arc"
+cask "zen"
 cask "chatgpt"
 cask "discord"
 cask "displaperture"
