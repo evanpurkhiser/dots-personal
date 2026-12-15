@@ -1,1 +1,1 @@
-export const defaultBrowser = "Arc";
+export const defaultBrowser = "Bark";
