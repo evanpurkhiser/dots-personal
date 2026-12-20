@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+# Codex shells run in a separate user namespace but share the host's
+# /run/user/1000. They can see the host's rootless Podman PID files while
+# lacking permission to join the namespace or inspect the pause process.
+#
+# Even with CONTAINER_HOST or --remote, Podman 6.2.1 probes local runtime
+# state during startup. It can mistake a live process for a recycled PID
+# and unlink pause.pid and each container's conmon.pid. A simple podman ps
+# can then break health checks and prevent systemd from starting containers.
+#
+# The standalone remote client skips that probe. The socket-activated
+# service runs under the host user manager and owns the rootless state.
+# Let connection errors propagate. Falling back to the local binary would
+# put the same PID files at risk.
+if [[ -n ${CODEX_THREAD_ID:-} ]]; then
+	exec /usr/bin/podman-remote "$@"
+fi
+
+exec /usr/bin/podman "$@"
