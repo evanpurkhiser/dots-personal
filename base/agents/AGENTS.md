@@ -51,6 +51,12 @@ conventions (prefixes, scopes, tone).
 
 ## Working Style
 
+- Follow the patterns used in the surrounding module and across the codebase.
+  Introduce a new pattern only when explicitly requested or
+  when it offers a clear advantage.
+  In the latter case, call out the departure,
+  explain why it warrants a new pattern,
+  and outline how to migrate existing uses when that would be worthwhile.
 - Before introducing a helper, prop, hook, component, dependency,
   or abstraction, inspect neighboring code and analogous repositories
   for an existing owner or established pattern that can be extended.
